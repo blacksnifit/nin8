@@ -6,105 +6,7 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
-  linux:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build \
-            libasound2-dev libjack-jackd2-dev \
-            libx11-dev libxext-dev libxinerama-dev libxrandr-dev libxcursor-dev libxcomposite-dev \
-            libfreetype6-dev libfontconfig1-dev \
-            libgtk-3-dev libwebkit2gtk-4.0-dev \
-            libcurl4-openssl-dev
-
-      - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-
-      - name: Build
-        run: cmake --build build --parallel
-
-      - name: Package
-        run: |
-          VERSION=${GITHUB_REF_NAME}
-          PKG=NINEIGHT-${VERSION}-linux-x86_64
-          mkdir -p dist/${PKG}
-          cp -r build/Nineight_artefacts/Release/VST3/NINEIGHT.vst3 dist/${PKG}/
-          cp build/Nineight_artefacts/Release/Standalone/NINEIGHT dist/${PKG}/
-          cp README.md dist/${PKG}/
-          tar -C dist -czf dist/${PKG}.tar.gz ${PKG}
-          echo "PKG=${PKG}" >> "$GITHUB_ENV"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.PKG }}
-          path: dist/${{ env.PKG }}.tar.gz
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/${{ env.PKG }}.tar.gz
-          generate_release_notes: true
-
-  macos:
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Install Ninja
-        run: brew install ninja
-
-      - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"
-
-      - name: Build
-        run: cmake --build build --parallel
-
-      - name: Package
-        run: |
-          VERSION=${GITHUB_REF_NAME}
-          PKG=NINEIGHT-${VERSION}-macos-universal
-          ART=build/Nineight_artefacts/Release
-          mkdir -p dist/${PKG}
-          cp -R ${ART}/VST3/NINEIGHT.vst3 dist/${PKG}/
-          cp -R ${ART}/AU/NINEIGHT.component dist/${PKG}/
-          cp -R ${ART}/Standalone/NINEIGHT.app dist/${PKG}/
-          cp README.md dist/${PKG}/
-          ditto -c -k --keepParent dist/${PKG} dist/${PKG}.zip
-          echo "PKG=${PKG}" >> "$GITHUB_ENV"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.PKG }}
-          path: dist/${{ env.PKG }}.zip
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/${{ env.PKG }}.zip
-          generate_release_notes: true
-
   windows:
     runs-on: windows-2022
     steps:
@@ -112,43 +14,39 @@ jobs:
         with:
           submodules: recursive
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
       - name: Install WebView2 SDK
         shell: pwsh
         run: |
           Register-PackageSource -Provider NuGet -Name nuget.org -Location https://www.nuget.org/api/v2 -Force -Trusted
           Install-Package Microsoft.Web.WebView2 -Scope CurrentUser -RequiredVersion 1.0.3485.44 -Source nuget.org -Force
 
-      - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Configure (WebView2 Patched)
+        run: cmake -B build-webview -DCMAKE_BUILD_TYPE=Release -DNINEIGHT_NO_WEBVIEW=OFF
 
-      - name: Build
-        run: cmake --build build --config Release --parallel
+      - name: Build (WebView2 Patched)
+        run: cmake --build build-webview --config Release --parallel
+
+      - name: Configure (Native Fallback)
+        run: cmake -B build-fallback -DCMAKE_BUILD_TYPE=Release -DNINEIGHT_NO_WEBVIEW=ON
+
+      - name: Build (Native Fallback)
+        run: cmake --build build-fallback --config Release --parallel
 
       - name: Package
         shell: pwsh
         run: |
           $VERSION = $env:GITHUB_REF_NAME
-          $PKG = "NINEIGHT-$VERSION-windows-x86_64"
-          $ART = "build/Nineight_artefacts/Release"
-          New-Item -ItemType Directory -Force -Path "dist/$PKG" | Out-Null
-          Copy-Item -Recurse "$ART/VST3/NINEIGHT.vst3" "dist/$PKG/"
-          Copy-Item "$ART/Standalone/NINEIGHT.exe" "dist/$PKG/"
-          Copy-Item README.md "dist/$PKG/"
-          Compress-Archive -Path "dist/$PKG/*" -DestinationPath "dist/$PKG.zip"
-          "PKG=$PKG" | Out-File -FilePath $env:GITHUB_ENV -Append
+          foreach ($variant in @("webview", "fallback")) {
+            $PKG = "NINEIGHT-$VERSION-windows-$variant-x86_64"
+            $ART = "build-$variant/Nineight_artefacts/Release"
+            New-Item -ItemType Directory -Force -Path "dist/$PKG" | Out-Null
+            Copy-Item -Recurse "$ART/VST3/NINEIGHT.vst3" "dist/$PKG/"
+            Copy-Item "$ART/Standalone/NINEIGHT.exe" "dist/$PKG/"
+            Copy-Item README.md "dist/$PKG/"
+            Compress-Archive -Path "dist/$PKG/*" -DestinationPath "dist/$PKG.zip" -Force
+          }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.PKG }}
-          path: dist/${{ env.PKG }}.zip
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/${{ env.PKG }}.zip
-          generate_release_notes: true
+          name: NINEIGHT-windows-builds
+          path: dist/*.zip
