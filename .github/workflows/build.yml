@@ -44,12 +44,13 @@ jobs:
         run: |
           $wv2Root = Join-Path $env:GITHUB_WORKSPACE "wv2"
           New-Item -ItemType Directory -Force -Path $wv2Root | Out-Null
-          $nupkg = Join-Path $wv2Root "Microsoft.Web.WebView2.1.0.3485.44.nupkg"
-          $pkgDir = Join-Path $wv2Root "Microsoft.Web.WebView2.1.0.3485.44"
-          Invoke-WebRequest -Uri "https://nuget.org" -OutFile $nupkg
-          Expand-Archive -Path $nupkg -DestinationPath $pkgDir -Force
-          Remove-Item $nupkg -Force
-          Get-ChildItem "$pkgDir/build/native" -Recurse | Select-Object FullName
+          nuget install Microsoft.Web.WebView2 -Version 1.0.3485.44 -OutputDirectory $wv2Root -ExcludeVersion
+          $pkgDir = Join-Path $wv2Root "Microsoft.Web.WebView2"
+          if (-not (Test-Path "$pkgDir/build/native")) {
+            Write-Error "WebView2 build/native folder missing under $pkgDir"
+            Get-ChildItem $wv2Root -Depth 2 | Select-Object FullName
+            exit 1
+          }
           $cmakePath = $wv2Root.Replace("\", "/")
           "WV2_ROOT=$cmakePath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
