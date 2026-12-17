@@ -127,15 +127,17 @@ jobs:
                   })
                   
           '@
-          $tail = $text.Substring ($end)
-          $semi = $tail.IndexOf(";")
-          if ($semi -lt 0) {
-            Write-Error "Could not find end of return statement in makeOptions"
+          $tail = $text.Substring($end)
+          $closeMatch = [regex]::Match($tail, '(?m)^\}')
+          if (-not $closeMatch.Success) {
+            Write-Error "Could not find closing brace of makeOptions"
             exit 1
           }
-          $tail = $tail.Substring (0, $semi + 1) + "`r`n    writeNin8Log (""areOptionsSupported="" + juce::String (WBC::areOptionsSupported (opts) ? ""true"" : ""false""));`r`n    return opts;`r`n" + $tail.Substring ($semi + 1)
-          $updated = $text.Substring (0, $start) + $replacement + $tail
-          Set-Content $file $updated -NoNewline
+          $pos = $closeMatch.Index
+          $inject = "`r`n    writeNin8Log (`"areOptionsSupported=`" + juce::String (WBC::areOptionsSupported (opts) ? `"true`" : `"false`"));`r`n    return opts;`r`n"
+          $tail = $tail.Substring(0, $pos) + $inject + $tail.Substring($pos)
+          $updated = $text.Substring(0, $start) + $replacement + $tail
+          Set-Content -Path $file -Value $updated -NoNewline
 
       - name: Install WebView2 SDK
         shell: pwsh
