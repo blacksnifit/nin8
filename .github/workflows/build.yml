@@ -14,20 +14,51 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Patch WebViewBridge.cpp for WebView2
+        shell: pwsh
+        run: |
+          $file = "src/bridge/WebViewBridge.cpp"
+          $text = Get-Content $file -Raw
+          if ($text -notmatch "Backend::webview2") {
+            $old = "return WBC::Options()"
+            $new = @"
+          return WBC::Options()
+                  .withBackend (WBC::Options::Backend::webview2)
+                  .withWinWebView2Options (
+                      WBC::Options::WinWebView2{}
+                          .withUserDataFolder (juce::File::getSpecialLocation (
+                              juce::File::SpecialLocationType::userApplicationDataDirectory)
+                              .getChildFile ("NINEIGHT").getChildFile ("WebView2"))
+                  )
+          "@
+            if (-not $text.Contains($old)) {
+              Write-Error "Could not find '$old' in $file"
+              exit 1
+            }
+            $text = $text.Replace($old, $new)
+            Set-Content $file $text -NoNewline
+          }
+
       - name: Install WebView2 SDK
         shell: pwsh
         run: |
-          Register-PackageSource -Provider NuGet -Name nuget.org -Location https://www.nuget.org/api/v2 -Force -Trusted
-          Install-Package Microsoft.Web.WebView2 -Scope CurrentUser -RequiredVersion 1.0.3485.44 -Source nuget.org -Force
+          nuget install Microsoft.Web.WebView2 -Version 1.0.3485.44 -OutputDirectory "${{ github.workspace }}\wv2"
 
       - name: Configure (WebView2 Patched)
-        run: cmake -B build-webview -DCMAKE_BUILD_TYPE=Release -DNINEIGHT_NO_WEBVIEW=OFF
+        run: >
+          cmake -B build-webview
+          -DCMAKE_BUILD_TYPE=Release
+          -DNINEIGHT_NO_WEBVIEW=OFF
+          -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ github.workspace }}\wv2"
 
       - name: Build (WebView2 Patched)
         run: cmake --build build-webview --config Release --parallel
 
       - name: Configure (Native Fallback)
-        run: cmake -B build-fallback -DCMAKE_BUILD_TYPE=Release -DNINEIGHT_NO_WEBVIEW=ON
+        run: >
+          cmake -B build-fallback
+          -DCMAKE_BUILD_TYPE=Release
+          -DNINEIGHT_NO_WEBVIEW=ON
 
       - name: Build (Native Fallback)
         run: cmake --build build-fallback --config Release --parallel
