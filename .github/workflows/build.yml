@@ -14,7 +14,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Patch WebViewBridge.cpp with WebView2 DLL location and trace log
+      - name: Patch WebViewBridge.cpp with HRESULT diagnostic
         shell: pwsh
         run: |
           $file = "src/bridge/WebViewBridge.cpp"
@@ -26,6 +26,10 @@ jobs:
             exit 1
           }
           $replacement = @'
+          #if JUCE_WINDOWS
+          #include <windows.h>
+          #endif
+
           static void writeNin8Log (const juce::String& line)
           {
               auto logFile = juce::File::getSpecialLocation (juce::File::SpecialLocationType::tempDirectory)
@@ -35,17 +39,50 @@ jobs:
 
           juce::WebBrowserComponent::Options WebViewBridge::makeOptions()
           {
-              auto userData = juce::File::getSpecialLocation (
-                                  juce::File::SpecialLocationType::tempDirectory)
-                                  .getChildFile ("NINEIGHT_WebView2");
-              userData.createDirectory();
+              #ifdef JUCE_USE_WIN_WEBVIEW2
+              writeNin8Log ("macro JUCE_USE_WIN_WEBVIEW2=" + juce::String (JUCE_USE_WIN_WEBVIEW2));
+              #else
+              writeNin8Log ("macro JUCE_USE_WIN_WEBVIEW2=UNDEF");
+              #endif
+
+              #ifdef JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING
+              writeNin8Log ("macro STATIC_LINKING=" + juce::String (JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING));
+              #else
+              writeNin8Log ("macro STATIC_LINKING=UNDEF");
+              #endif
 
               auto exeDir = juce::File::getSpecialLocation (
                                 juce::File::SpecialLocationType::currentExecutableFile)
                                 .getParentDirectory();
               auto loaderDll = exeDir.getChildFile ("WebView2Loader.dll");
-              writeNin8Log ("exeDir=" + exeDir.getFullPathName()
-                            + " dllExists=" + juce::String (loaderDll.existsAsFile() ? "true" : "false"));
+              #if JUCE_WINDOWS
+              if (auto mod = LoadLibraryW (loaderDll.getFullPathName().toWideCharPointer()))
+              {
+                  using Fn = HRESULT (STDAPICALLTYPE*) (PCWSTR, LPWSTR*);
+                  if (auto fn = reinterpret_cast<Fn> (GetProcAddress (mod, "GetAvailableCoreWebView2BrowserVersionString")))
+                  {
+                      LPWSTR ver = nullptr;
+                      HRESULT hr = fn (nullptr, &ver);
+                      writeNin8Log ("probe hr=0x" + juce::String::toHexString ((int) hr)
+                                    + " ver=" + (ver != nullptr ? juce::String (ver) : juce::String ("null")));
+                      if (ver != nullptr)
+                          CoTaskMemFree (ver);
+                  }
+                  else
+                  {
+                      writeNin8Log ("probe GetProcAddress failed");
+                  }
+              }
+              else
+              {
+                  writeNin8Log ("probe LoadLibrary failed err=" + juce::String ((int) GetLastError()));
+              }
+              #endif
+
+              auto userData = juce::File::getSpecialLocation (
+                                  juce::File::SpecialLocationType::tempDirectory)
+                                  .getChildFile ("NINEIGHT_WebView2");
+              userData.createDirectory();
 
               auto wv2Opts = WBC::Options::WinWebView2{}
                   .withUserDataFolder (userData)
@@ -62,12 +99,8 @@ jobs:
                   {
                       const juce::ScopedLock sl (zipLock);
                       if (uiZip == nullptr)
-                      {
                           uiZip = std::make_unique<juce::ZipFile> (
                               new juce::MemoryInputStream (BinaryData::webui_zip, (size_t) BinaryData::webui_zipSize, false), true);
-                          writeNin8Log ("zip entries=" + juce::String (uiZip->getNumEntries())
-                                        + " rawSize=" + juce::String (BinaryData::webui_zipSize));
-                      }
 
                       juce::String rootPrefix;
                       for (int i = 0; i < uiZip->getNumEntries(); ++i)
@@ -100,24 +133,15 @@ jobs:
                               break;
                           }
                       }
-
                       if (index < 0)
-                      {
-                          writeNin8Log ("MISS path=" + path + " target=" + target);
                           return std::nullopt;
-                      }
 
                       std::unique_ptr<juce::InputStream> stream (uiZip->createStreamForEntry (index));
                       if (stream == nullptr)
-                      {
-                          writeNin8Log ("NULL_STREAM target=" + target);
                           return std::nullopt;
-                      }
 
                       juce::MemoryBlock data;
                       stream->readIntoMemoryBlock (data);
-                      writeNin8Log ("HIT path=" + path + " -> " + target + " bytes=" + juce::String (data.getSize()));
-
                       WBC::Resource res;
                       res.data.resize (data.getSize());
                       std::memcpy (res.data.data(), data.getData(), data.getSize());
