@@ -42,14 +42,23 @@ jobs:
       - name: Install WebView2 SDK
         shell: pwsh
         run: |
-          nuget install Microsoft.Web.WebView2 -Version 1.0.3485.44 -OutputDirectory "${{ github.workspace }}\wv2"
+          $wv2Root = Join-Path $env:GITHUB_WORKSPACE "wv2"
+          New-Item -ItemType Directory -Force -Path $wv2Root | Out-Null
+          $nupkg = Join-Path $wv2Root "Microsoft.Web.WebView2.1.0.3485.44.nupkg"
+          $pkgDir = Join-Path $wv2Root "Microsoft.Web.WebView2.1.0.3485.44"
+          Invoke-WebRequest -Uri "https://nuget.org" -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath $pkgDir -Force
+          Remove-Item $nupkg -Force
+          Get-ChildItem "$pkgDir/build/native" -Recurse | Select-Object FullName
+          $cmakePath = $wv2Root.Replace("\", "/")
+          "WV2_ROOT=$cmakePath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Configure (WebView2 Patched)
         run: >
           cmake -B build-webview
           -DCMAKE_BUILD_TYPE=Release
           -DNINEIGHT_NO_WEBVIEW=OFF
-          -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ github.workspace }}\wv2"
+          -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ env.WV2_ROOT }}"
 
       - name: Build (WebView2 Patched)
         run: cmake --build build-webview --config Release --parallel
@@ -59,6 +68,7 @@ jobs:
           cmake -B build-fallback
           -DCMAKE_BUILD_TYPE=Release
           -DNINEIGHT_NO_WEBVIEW=ON
+          -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ env.WV2_ROOT }}"
 
       - name: Build (Native Fallback)
         run: cmake --build build-fallback --config Release --parallel
