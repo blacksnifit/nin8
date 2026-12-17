@@ -14,30 +14,128 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Patch WebViewBridge.cpp for WebView2
+      - name: Inspect ui/webui.zip entries
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead("$env:GITHUB_WORKSPACE/ui/webui.zip")
+          $zip.Entries | Select-Object FullName, Length | Format-Table -AutoSize
+          $zip.Dispose()
+
+      - name: Patch WebViewBridge.cpp with WebView2 fix and trace log
         shell: pwsh
         run: |
           $file = "src/bridge/WebViewBridge.cpp"
           $text = Get-Content $file -Raw
-          if ($text -notmatch "Backend::webview2") {
-            $old = "return WBC::Options()"
-            $new = @"
-          return WBC::Options()
+          $start = $text.IndexOf("juce::WebBrowserComponent::Options WebViewBridge::makeOptions()")
+          $end = $text.IndexOf('.withNativeFunction ("synthReady"')
+          if ($start -lt 0 -or $end -lt 0) {
+            Write-Error "Could not locate makeOptions block in $file"
+            exit 1
+          }
+          $replacement = @'
+          static void writeNin8Log (const juce::String& line)
+          {
+              auto logFile = juce::File::getSpecialLocation (juce::File::SpecialLocationType::tempDirectory)
+                                 .getChildFile ("nineight_webview_debug.log");
+              logFile.appendText (line + "\r\n");
+          }
+
+          juce::WebBrowserComponent::Options WebViewBridge::makeOptions()
+          {
+              auto userData = juce::File::getSpecialLocation (
+                                  juce::File::SpecialLocationType::tempDirectory)
+                                  .getChildFile ("NINEIGHT_WebView2");
+              userData.createDirectory();
+
+              auto opts = WBC::Options()
                   .withBackend (WBC::Options::Backend::webview2)
                   .withWinWebView2Options (
                       WBC::Options::WinWebView2{}
-                          .withUserDataFolder (juce::File::getSpecialLocation (
-                              juce::File::SpecialLocationType::userApplicationDataDirectory)
-                              .getChildFile ("NINEIGHT").getChildFile ("WebView2"))
+                          .withUserDataFolder (userData)
+                          .withBuiltInErrorPageDisabled()
                   )
-          "@
-            if (-not $text.Contains($old)) {
-              Write-Error "Could not find '$old' in $file"
-              exit 1
-            }
-            $text = $text.Replace($old, $new)
-            Set-Content $file $text -NoNewline
+                  .withNativeIntegrationEnabled()
+                  .withKeepPageLoadedWhenBrowserIsHidden()
+                  .withResourceProvider ([this] (const juce::String& path) -> std::optional<WBC::Resource>
+                  {
+                      const juce::ScopedLock sl (zipLock);
+                      if (uiZip == nullptr)
+                      {
+                          uiZip = std::make_unique<juce::ZipFile> (
+                              new juce::MemoryInputStream (BinaryData::webui_zip, (size_t) BinaryData::webui_zipSize, false), true);
+                          writeNin8Log ("zip entries=" + juce::String (uiZip->getNumEntries())
+                                        + " rawSize=" + juce::String (BinaryData::webui_zipSize));
+                          for (int i = 0; i < juce::jmin (8, uiZip->getNumEntries()); ++i)
+                              writeNin8Log ("  entry[" + juce::String (i) + "]=" + uiZip->getEntry (i)->filename);
+                      }
+
+                      juce::String rootPrefix;
+                      for (int i = 0; i < uiZip->getNumEntries(); ++i)
+                      {
+                          auto name = uiZip->getEntry (i)->filename.replaceCharacter ('\\', '/');
+                          if (name == "index.html" || name.endsWith ("/index.html"))
+                          {
+                              rootPrefix = name.upToLastOccurrenceOf ("index.html", false, true);
+                              break;
+                          }
+                      }
+
+                      auto cleanPath = path.upToFirstOccurrenceOf ("?", false, false)
+                                           .upToFirstOccurrenceOf ("#", false, false)
+                                           .replaceCharacter ('\\', '/');
+                      auto relPath = (cleanPath == "/" || cleanPath.isEmpty())
+                                         ? juce::String ("index.html")
+                                         : cleanPath.trimCharactersAtStart ("/");
+                      auto target = rootPrefix + relPath;
+
+                      int index = -1;
+                      for (int i = 0; i < uiZip->getNumEntries(); ++i)
+                      {
+                          auto candidate = uiZip->getEntry (i)->filename.replaceCharacter ('\\', '/');
+                          if (candidate.startsWith ("./"))
+                              candidate = candidate.substring (2);
+                          if (candidate.equalsIgnoreCase (target))
+                          {
+                              index = i;
+                              break;
+                          }
+                      }
+
+                      if (index < 0)
+                      {
+                          writeNin8Log ("MISS path=" + path + " target=" + target);
+                          return std::nullopt;
+                      }
+
+                      std::unique_ptr<juce::InputStream> stream (uiZip->createStreamForEntry (index));
+                      if (stream == nullptr)
+                      {
+                          writeNin8Log ("NULL_STREAM target=" + target);
+                          return std::nullopt;
+                      }
+
+                      juce::MemoryBlock data;
+                      stream->readIntoMemoryBlock (data);
+                      writeNin8Log ("HIT path=" + path + " -> " + target + " bytes=" + juce::String (data.getSize()));
+
+                      WBC::Resource res;
+                      res.data.resize (data.getSize());
+                      std::memcpy (res.data.data(), data.getData(), data.getSize());
+                      res.mimeType = mimeForPath (relPath);
+                      return res;
+                  })
+                  
+          '@
+          $tail = $text.Substring ($end)
+          $semi = $tail.IndexOf(";")
+          if ($semi -lt 0) {
+            Write-Error "Could not find end of return statement in makeOptions"
+            exit 1
           }
+          $tail = $tail.Substring (0, $semi + 1) + "`r`n    writeNin8Log (""areOptionsSupported="" + juce::String (WBC::areOptionsSupported (opts) ? ""true"" : ""false""));`r`n    return opts;`r`n" + $tail.Substring ($semi + 1)
+          $updated = $text.Substring (0, $start) + $replacement + $tail
+          Set-Content $file $updated -NoNewline
 
       - name: Install WebView2 SDK
         shell: pwsh
@@ -45,12 +143,6 @@ jobs:
           $wv2Root = Join-Path $env:GITHUB_WORKSPACE "wv2"
           New-Item -ItemType Directory -Force -Path $wv2Root | Out-Null
           nuget install Microsoft.Web.WebView2 -Version 1.0.3485.44 -OutputDirectory $wv2Root -ExcludeVersion
-          $pkgDir = Join-Path $wv2Root "Microsoft.Web.WebView2"
-          if (-not (Test-Path "$pkgDir/build/native")) {
-            Write-Error "WebView2 build/native folder missing under $pkgDir"
-            Get-ChildItem $wv2Root -Depth 2 | Select-Object FullName
-            exit 1
-          }
           $cmakePath = $wv2Root.Replace("\", "/")
           "WV2_ROOT=$cmakePath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -64,31 +156,19 @@ jobs:
       - name: Build (WebView2 Patched)
         run: cmake --build build-webview --config Release --parallel
 
-      - name: Configure (Native Fallback)
-        run: >
-          cmake -B build-fallback
-          -DCMAKE_BUILD_TYPE=Release
-          -DNINEIGHT_NO_WEBVIEW=ON
-          -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ env.WV2_ROOT }}"
-
-      - name: Build (Native Fallback)
-        run: cmake --build build-fallback --config Release --parallel
-
       - name: Package
         shell: pwsh
         run: |
           $VERSION = $env:GITHUB_REF_NAME
-          foreach ($variant in @("webview", "fallback")) {
-            $PKG = "NINEIGHT-$VERSION-windows-$variant-x86_64"
-            $ART = "build-$variant/Nineight_artefacts/Release"
-            New-Item -ItemType Directory -Force -Path "dist/$PKG" | Out-Null
-            Copy-Item -Recurse "$ART/VST3/NINEIGHT.vst3" "dist/$PKG/"
-            Copy-Item "$ART/Standalone/NINEIGHT.exe" "dist/$PKG/"
-            Copy-Item README.md "dist/$PKG/"
-            Compress-Archive -Path "dist/$PKG/*" -DestinationPath "dist/$PKG.zip" -Force
-          }
+          $PKG = "NINEIGHT-$VERSION-windows-webview-x86_64"
+          $ART = "build-webview/Nineight_artefacts/Release"
+          New-Item -ItemType Directory -Force -Path "dist/$PKG" | Out-Null
+          Copy-Item -Recurse "$ART/VST3/NINEIGHT.vst3" "dist/$PKG/"
+          Copy-Item "$ART/Standalone/NINEIGHT.exe" "dist/$PKG/"
+          Copy-Item README.md "dist/$PKG/"
+          Compress-Archive -Path "dist/$PKG/*" -DestinationPath "dist/$PKG.zip" -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: NINEIGHT-windows-builds
+          name: NINEIGHT-windows-webview
           path: dist/*.zip
