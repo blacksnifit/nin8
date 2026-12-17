@@ -14,13 +14,12 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Inspect ui/webui.zip entries
+      - name: Force pure static WebView2 linking in CMakeLists.txt
         shell: pwsh
         run: |
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead("$env:GITHUB_WORKSPACE/ui/webui.zip")
-          $zip.Entries | Select-Object FullName, Length | Format-Table -AutoSize
-          $zip.Dispose()
+          $cmake = Get-Content "CMakeLists.txt" -Raw
+          $cmake = $cmake -replace '\$<\$\<PLATFORM_ID:Windows\>:JUCE_USE_WIN_WEBVIEW2=1>\r?\n', ''
+          Set-Content -Path "CMakeLists.txt" -Value $cmake -NoNewline
 
       - name: Patch WebViewBridge.cpp with WebView2 fix and trace log
         shell: pwsh
