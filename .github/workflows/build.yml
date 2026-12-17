@@ -14,14 +14,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Force pure static WebView2 linking in CMakeLists.txt
-        shell: pwsh
-        run: |
-          $cmake = Get-Content "CMakeLists.txt" -Raw
-          $cmake = $cmake -replace '\$<\$\<PLATFORM_ID:Windows\>:JUCE_USE_WIN_WEBVIEW2=1>\r?\n', ''
-          Set-Content -Path "CMakeLists.txt" -Value $cmake -NoNewline
-
-      - name: Patch WebViewBridge.cpp with WebView2 fix and trace log
+      - name: Patch WebViewBridge.cpp with WebView2 DLL location and trace log
         shell: pwsh
         run: |
           $file = "src/bridge/WebViewBridge.cpp"
@@ -47,13 +40,22 @@ jobs:
                                   .getChildFile ("NINEIGHT_WebView2");
               userData.createDirectory();
 
+              auto exeDir = juce::File::getSpecialLocation (
+                                juce::File::SpecialLocationType::currentExecutableFile)
+                                .getParentDirectory();
+              auto loaderDll = exeDir.getChildFile ("WebView2Loader.dll");
+              writeNin8Log ("exeDir=" + exeDir.getFullPathName()
+                            + " dllExists=" + juce::String (loaderDll.existsAsFile() ? "true" : "false"));
+
+              auto wv2Opts = WBC::Options::WinWebView2{}
+                  .withUserDataFolder (userData)
+                  .withBuiltInErrorPageDisabled();
+              if (loaderDll.existsAsFile())
+                  wv2Opts = wv2Opts.withDLLLocation (loaderDll);
+
               auto opts = WBC::Options()
                   .withBackend (WBC::Options::Backend::webview2)
-                  .withWinWebView2Options (
-                      WBC::Options::WinWebView2{}
-                          .withUserDataFolder (userData)
-                          .withBuiltInErrorPageDisabled()
-                  )
+                  .withWinWebView2Options (wv2Opts)
                   .withNativeIntegrationEnabled()
                   .withKeepPageLoadedWhenBrowserIsHidden()
                   .withResourceProvider ([this] (const juce::String& path) -> std::optional<WBC::Resource>
@@ -65,8 +67,6 @@ jobs:
                               new juce::MemoryInputStream (BinaryData::webui_zip, (size_t) BinaryData::webui_zipSize, false), true);
                           writeNin8Log ("zip entries=" + juce::String (uiZip->getNumEntries())
                                         + " rawSize=" + juce::String (BinaryData::webui_zipSize));
-                          for (int i = 0; i < juce::jmin (8, uiZip->getNumEntries()); ++i)
-                              writeNin8Log ("  entry[" + juce::String (i) + "]=" + uiZip->getEntry (i)->filename);
                       }
 
                       juce::String rootPrefix;
@@ -163,9 +163,11 @@ jobs:
           $VERSION = $env:GITHUB_REF_NAME
           $PKG = "NINEIGHT-$VERSION-windows-webview-x86_64"
           $ART = "build-webview/Nineight_artefacts/Release"
+          $DLL = "$env:GITHUB_WORKSPACE/wv2/Microsoft.Web.WebView2/build/native/x64/WebView2Loader.dll"
           New-Item -ItemType Directory -Force -Path "dist/$PKG" | Out-Null
           Copy-Item -Recurse "$ART/VST3/NINEIGHT.vst3" "dist/$PKG/"
           Copy-Item "$ART/Standalone/NINEIGHT.exe" "dist/$PKG/"
+          Copy-Item $DLL "dist/$PKG/"
           Copy-Item README.md "dist/$PKG/"
           Compress-Archive -Path "dist/$PKG/*" -DestinationPath "dist/$PKG.zip" -Force
 
