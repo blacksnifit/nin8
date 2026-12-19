@@ -14,7 +14,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Patch WebViewBridge.cpp with HRESULT diagnostic
+      - name: Patch WebViewBridge.cpp for Windows WebView2
         shell: pwsh
         run: |
           $file = "src/bridge/WebViewBridge.cpp"
@@ -26,71 +26,24 @@ jobs:
             exit 1
           }
           $replacement = @'
-          #if JUCE_WINDOWS
-          #include <windows.h>
-          #endif
-
-          static void writeNin8Log (const juce::String& line)
-          {
-              auto logFile = juce::File::getSpecialLocation (juce::File::SpecialLocationType::tempDirectory)
-                                 .getChildFile ("nineight_webview_debug.log");
-              logFile.appendText (line + "\r\n");
-          }
-
           juce::WebBrowserComponent::Options WebViewBridge::makeOptions()
           {
-              #ifdef JUCE_USE_WIN_WEBVIEW2
-              writeNin8Log ("macro JUCE_USE_WIN_WEBVIEW2=" + juce::String (JUCE_USE_WIN_WEBVIEW2));
-              #else
-              writeNin8Log ("macro JUCE_USE_WIN_WEBVIEW2=UNDEF");
-              #endif
-
-              #ifdef JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING
-              writeNin8Log ("macro STATIC_LINKING=" + juce::String (JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING));
-              #else
-              writeNin8Log ("macro STATIC_LINKING=UNDEF");
-              #endif
-
-              auto exeDir = juce::File::getSpecialLocation (
-                                juce::File::SpecialLocationType::currentExecutableFile)
-                                .getParentDirectory();
-              auto loaderDll = exeDir.getChildFile ("WebView2Loader.dll");
-              #if JUCE_WINDOWS
-              if (auto mod = LoadLibraryW (loaderDll.getFullPathName().toWideCharPointer()))
-              {
-                  using Fn = HRESULT (STDAPICALLTYPE*) (PCWSTR, LPWSTR*);
-                  if (auto fn = reinterpret_cast<Fn> (GetProcAddress (mod, "GetAvailableCoreWebView2BrowserVersionString")))
-                  {
-                      LPWSTR ver = nullptr;
-                      HRESULT hr = fn (nullptr, &ver);
-                      writeNin8Log ("probe hr=0x" + juce::String::toHexString ((int) hr)
-                                    + " ver=" + (ver != nullptr ? juce::String (ver) : juce::String ("null")));
-                      if (ver != nullptr)
-                          CoTaskMemFree (ver);
-                  }
-                  else
-                  {
-                      writeNin8Log ("probe GetProcAddress failed");
-                  }
-              }
-              else
-              {
-                  writeNin8Log ("probe LoadLibrary failed err=" + juce::String ((int) GetLastError()));
-              }
-              #endif
-
               auto userData = juce::File::getSpecialLocation (
                                   juce::File::SpecialLocationType::tempDirectory)
                                   .getChildFile ("NINEIGHT_WebView2");
               userData.createDirectory();
 
+              auto exeDir = juce::File::getSpecialLocation (
+                                juce::File::SpecialLocationType::currentExecutableFile)
+                                .getParentDirectory();
+              auto loaderDll = exeDir.getChildFile ("WebView2Loader.dll");
+
               auto wv2Opts = WBC::Options::WinWebView2{}
-                  .withUserDataFolder (userData)
-                  .withBuiltInErrorPageDisabled();
+                  .withUserDataFolder (userData);
               if (loaderDll.existsAsFile())
                   wv2Opts = wv2Opts.withDLLLocation (loaderDll);
 
-              auto opts = WBC::Options()
+              return WBC::Options()
                   .withBackend (WBC::Options::Backend::webview2)
                   .withWinWebView2Options (wv2Opts)
                   .withNativeIntegrationEnabled()
@@ -150,16 +103,7 @@ jobs:
                   })
                   
           '@
-          $tail = $text.Substring($end)
-          $closeMatch = [regex]::Match($tail, '(?m)^\}')
-          if (-not $closeMatch.Success) {
-            Write-Error "Could not find closing brace of makeOptions"
-            exit 1
-          }
-          $pos = $closeMatch.Index
-          $inject = "`r`n    writeNin8Log (`"areOptionsSupported=`" + juce::String (WBC::areOptionsSupported (opts) ? `"true`" : `"false`"));`r`n    return opts;`r`n"
-          $tail = $tail.Substring(0, $pos) + $inject + $tail.Substring($pos)
-          $updated = $text.Substring(0, $start) + $replacement + $tail
+          $updated = $text.Substring(0, $start) + $replacement + $text.Substring($end)
           Set-Content -Path $file -Value $updated -NoNewline
 
       - name: Install WebView2 SDK
@@ -171,14 +115,14 @@ jobs:
           $cmakePath = $wv2Root.Replace("\", "/")
           "WV2_ROOT=$cmakePath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Configure (WebView2 Patched)
+      - name: Configure
         run: >
           cmake -B build-webview
           -DCMAKE_BUILD_TYPE=Release
           -DNINEIGHT_NO_WEBVIEW=OFF
           -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ env.WV2_ROOT }}"
 
-      - name: Build (WebView2 Patched)
+      - name: Build
         run: cmake --build build-webview --config Release --parallel
 
       - name: Package
